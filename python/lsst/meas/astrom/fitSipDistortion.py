@@ -328,7 +328,7 @@ class FitSipDistortionTask(lsst.pipe.base.Task):
 
         Parameters
         ----------
-        matches : list of :cpp:class:`lsst::afw::table::ReferenceMatch`
+        matches : list of :cpp:type:`lsst::afw::table::ReferenceMatch`
             A sequence of reference object/source matches.
             The following fields are read:
 

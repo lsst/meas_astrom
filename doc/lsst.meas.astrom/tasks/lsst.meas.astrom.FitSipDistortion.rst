@@ -129,5 +129,5 @@ Cyan Ellipse
     Same as Green Ellipse, but for matches that were rejected as outliers.
 
 Reference to parameters:
-See :lsst-task:`lsst.pipe.base.Task`; FitSipDistortionTask does not add any
+See `lsst.pipe.base.Task`; FitSipDistortionTask does not add any
 additional constructor parameters.
