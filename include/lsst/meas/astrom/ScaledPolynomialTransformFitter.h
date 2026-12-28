@@ -233,6 +233,9 @@ public:
      *  @return A pair of the smallest rejected weighted offset (units of sigma)
      *          and the number of point rejected.
      *
+     *  @throws lsst::pex::exceptions::RuntimeError Thrown if the weighted
+     *          offset of any data point is NaN.
+     *
      *  Should be called after updateIntrinsicScatter() and before fit() if
      *  the fitter is being used in an outlier rejection loop.
      */

@@ -47,12 +47,14 @@ typedef boost::multi_index_container<
 // "Fast Algorithms for Matching CCD Images to a Stellar Catalogue"
 
 /**
-Return |ang1-ang2| wrapped into the range [0, 2 pi]
+Return the magnitude of the smallest angle between ang1 and ang2, in the range [0, pi]
 
 @param[in] ang1  angle 1 (rad)
 @param[in] ang2  angle 2 (rad)
 */
-inline double absDeltaAngle(double ang1, double ang2) { return std::fmod(std::fabs(ang1 - ang2), M_PI * 2); }
+inline double absDeltaAngle(double ang1, double ang2) {
+    return std::fabs(std::remainder(ang1 - ang2, M_PI * 2));
+}
 
 bool cmpPair(ProxyPair const &a, ProxyPair const &b) { return a.distance > b.distance; }
 
@@ -123,12 +125,12 @@ std::vector<ProxyPair>::iterator searchPair3(std::vector<ProxyPair> &a, ProxyPai
     for (auto i = a.begin(); i != a.end(); ++i) {
         double dd = std::fabs(i->distance - p.distance);
 #if 1
-        if (dd < e && absDeltaAngle(p.pa, i->pa - dpa) < e_dpa && dd < dd_min && (i->first == q.first)) {
+        if (dd < e && absDeltaAngle(p.pa, i->pa + dpa) < e_dpa && dd < dd_min && (i->first == q.first)) {
             dd_min = dd;
             idx = i;
         }
 #else
-        if (dd < e && absDeltaAngle(p.pa, i->pa - dpa) < dpa_min) {
+        if (dd < e && absDeltaAngle(p.pa, i->pa + dpa) < dpa_min) {
             dpa_min = std::fabs(p.pa - i->pa - dpa);
             idx = i;
         }
@@ -626,9 +628,10 @@ afwTable::ReferenceMatchVector matchOptimisticB(afwTable::SimpleCatalog const &p
                     double b = coeff[2];
                     double c = coeff[4];
                     double d = coeff[5];
-                    geom::Angle const theta(std::acos((a * b + c * d) /
-                                                      (std::sqrt(a * a + c * c) * std::sqrt(b * b + d * d))),
-                                            geom::radians);
+                    double const cosTheta =
+                            (a * b + c * d) / (std::sqrt(a * a + c * c) * std::sqrt(b * b + d * d));
+                    // Round-off can take the cosine out of range if the axes are parallel.
+                    geom::Angle const theta(std::acos(std::clamp(cosTheta, -1.0, 1.0)), geom::radians);
                     if (verbose) {
                         std::cout << "Linear fit from match:" << std::endl;
                         std::cout << coeff[0] << " " << coeff[1] << " " << coeff[2] << std::endl;

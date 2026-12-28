@@ -25,6 +25,8 @@ import os
 import unittest
 import pickle
 
+import numpy as np
+
 import lsst.geom
 import lsst.afw.geom as afwGeom
 import lsst.afw.table as afwTable
@@ -181,6 +183,69 @@ class TestMatchOptimisticB(unittest.TestCase):
         for src in sourceCat:
             src.updateCoord(self.wcs)
         return sourceCat
+
+    def checkRotatedMatch(self, x, y, rotation):
+        """Check that all objects are matched when there is a rotation between
+        the sources and the reference objects.
+
+        Parameters
+        ----------
+        x, y : `numpy.ndarray`
+            Pixel positions relative to the center of rotation, in order of
+            decreasing flux.
+        rotation : `float`
+            Rotation from the sources to the reference objects (degrees), half
+            of which is applied to each of them.
+        """
+        center = lsst.geom.Extent2D(self.wcs.getPixelOrigin())
+        sourceRotation = lsst.geom.LinearTransform.makeRotation(-0.5*rotation*lsst.geom.degrees)
+        refRotation = lsst.geom.LinearTransform.makeRotation(0.5*rotation*lsst.geom.degrees)
+
+        sourceSchema = afwTable.SourceTable.makeMinimalSchema()
+        centroidKey = afwTable.Point2DKey.addFields(sourceSchema, "pos", "position", "pixel")
+        sourceSchema.addField("flux_instFlux", type=float)
+        sourceSchema.getAliasMap().set("slot_Centroid", "pos")
+        sourceSchema.getAliasMap().set("slot_ApFlux", "flux")
+        sourceCat = afwTable.SourceCatalog(sourceSchema)
+        refCat = afwTable.SimpleCatalog(
+            convertReferenceCatalog._makeSchema(filterNameList=["r"], addCentroid=True))
+        for i, xy in enumerate(zip(x, y)):
+            position = lsst.geom.Point2D(*xy)
+            source = sourceCat.addNew()
+            source.setId(i)
+            source.set(centroidKey, sourceRotation(position) + center)
+            source["flux_instFlux"] = 1000.0 - i
+            refObj = refCat.addNew()
+            refObj.setId(i)
+            refObj.setCoord(self.wcs.pixelToSky(refRotation(position) + center))
+            refObj["r_flux"] = 1000.0 - i
+
+        control = matchOptimisticB.MatchOptimisticBControl()
+        control.minMatchedPairs = len(x) - 1
+        matches = matchOptimisticB.matchOptimisticB(refCat, sourceCat, control, self.wcs, 0)
+        self.assertEqual(sorted((m.first.getId(), m.second.getId()) for m in matches),
+                         [(i, i) for i in range(len(x))])
+
+    def testRotation(self):
+        """Test matching with rotations up to the configured maximum."""
+        rng = np.random.default_rng(4)
+        x, y = rng.uniform(-1000, 1000, (2, 20))
+        for rotation in (-0.9, -0.4, 0.0, 0.4, 0.9):
+            with self.subTest(rotation=rotation):
+                self.checkRotatedMatch(x, y, rotation)
+
+    def testPositionAngleWrap(self):
+        """Test matching when the rotation between the sources and the
+        reference objects moves the position angles of the pairs across the
+        discontinuity at 180 degrees.
+        """
+        rng = np.random.default_rng(3)
+        # Place the objects from right to left in order of decreasing flux,
+        # close to a horizontal line, so that the vectors from brighter to
+        # fainter objects all have position angles close to 180 degrees.
+        x = -np.cumsum(rng.uniform(200, 400, 12))
+        y = rng.uniform(-0.25, 0.25, 12)
+        self.checkRotatedMatch(x - x.mean(), y, 0.4)
 
     def testArgumentErrors(self):
         """Test argument sanity checking in matchOptimisticB

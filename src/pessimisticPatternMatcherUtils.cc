@@ -23,6 +23,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
 #include <cmath>
 #include "ndarray/eigen.h"
 #include "lsst/meas/astrom/pessimisticPatternMatcherUtils.h"
@@ -121,8 +122,10 @@ PatternResult construct_pattern_and_shift_rot_matrix(
             ref_pattern.reserve(n_match);
             src_pattern.reserve(n_match);
             for (size_t idx = 0; idx < n_match; idx++) {
-                ref_pattern[idx] = ndarray::asEigenMatrix(reference_array[candidate_pairs[idx].first]);
-                src_pattern[idx] = ndarray::asEigenMatrix(src_pattern_array[candidate_pairs[idx].second]);
+                ref_pattern.emplace_back(
+                        ndarray::asEigenMatrix(reference_array[candidate_pairs[idx].first]).head<3>());
+                src_pattern.emplace_back(
+                        ndarray::asEigenMatrix(src_pattern_array[candidate_pairs[idx].second]).head<3>());
             }
             // TODO: DM-32985 Implement least squares linear fitting here. Look at python example linked in
             // ticket for how to implement.
@@ -215,6 +218,9 @@ RotationTestResult test_rotation(ndarray::Array<double, 1, 1> const& src_center,
     double proj_src_delta_sq = proj_src_delta.dot(proj_ref_delta);
     double cos_rot_sq = proj_src_delta_sq * proj_src_delta_sq /
                         (proj_src_delta.dot(proj_src_delta) * proj_ref_delta.dot(proj_ref_delta));
+    // Round-off can take this just above one when there is no rotation, in which case the sine of the
+    // rotation angle would not be a real number.
+    cos_rot_sq = std::min(cos_rot_sq, 1.0);
     if (cos_rot_sq < max_cos_rot_sq) {
         // Return failure if the rotation isn't within tolerance.
         return RotationTestResult();
