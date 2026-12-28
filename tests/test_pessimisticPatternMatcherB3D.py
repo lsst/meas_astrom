@@ -105,6 +105,58 @@ class TestPessimisticPatternMatcherB(unittest.TestCase):
         self.assertEqual(pattern_list[4], 32)
         self.assertEqual(pattern_list[5], 64)
 
+    def _constructPattern(self, reference_array, source_pattern):
+        """Search for a source pattern in a reference array.
+        """
+        matcher = PessimisticPatternMatcherB(reference_array=reference_array, log=self.log)
+        return matcher._construct_pattern_and_shift_rot_matrix(
+            source_pattern, 6, np.cos(np.radians(60. / 3600.)),
+            np.cos(np.radians(1.0)) ** 2, np.radians(5./3600.))
+
+    def testConstructPatternIdentical(self):
+        """ Test that patterns with no shift or rotation at all are found and
+        yield an identity transform.
+        """
+        reference = self.reference_obj_array[:200, :3]
+        for start in range(0, 190):
+            with self.subTest(start=start):
+                pattern_struct = self._constructPattern(reference, reference[start:start + 6])
+                self.assertEqual(pattern_struct.ref_candidates, list(range(start, start + 6)))
+                self.assertIsNotNone(pattern_struct.shift_rot_matrix)
+                np.testing.assert_allclose(pattern_struct.shift_rot_matrix, np.identity(3), atol=1e-6)
+
+    @staticmethod
+    def _rotateHalfTurn(vectors, axis):
+        """Rotate unit vectors by 180 degrees about an axis.
+        """
+        return 2*np.outer(np.dot(vectors, axis), axis) - vectors
+
+    def testConstructPatternHalfTurn(self):
+        """ Test that a pattern rotated by 180 degrees about its center is not
+        accepted as a match to the original.
+        """
+        reference = self.reference_obj_array[:200, :3]
+        for start in range(0, 190):
+            with self.subTest(start=start):
+                pattern = self._rotateHalfTurn(reference[start:start + 9], reference[start])
+                self.assertEqual(self._constructPattern(reference, pattern).ref_candidates, [])
+
+    def testConstructPatternAfterHalfTurnCandidate(self):
+        """ Test that the correct candidate is found when a candidate that
+        differs from it by a rotation of 180 degrees is tested first.
+        """
+        for start in range(0, 900, 9):
+            with self.subTest(start=start):
+                pattern = self.reference_obj_array[start:start + 9, :3]
+                center = pattern[0]
+                # A slightly larger pattern is tested first, because the pair
+                # separations are searched from the middle of the range.
+                decoy = center + 1.001*(self._rotateHalfTurn(pattern[1:6], center) - center)
+                decoy /= np.linalg.norm(decoy, axis=1)[:, np.newaxis]
+                pattern_struct = self._constructPattern(np.concatenate([pattern[:6], decoy]), pattern[:6])
+                self.assertEqual(pattern_struct.ref_candidates, [0, 1, 2, 3, 4, 5])
+                self.assertIsNotNone(pattern_struct.shift_rot_matrix)
+
     def testMatchPerfect(self):
         """ Input objects that have no shift or rotation to the matcher
         and test that we return a match.
