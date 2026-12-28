@@ -34,6 +34,7 @@ import lsst.afw.math
 from lsst.afw.fits import readMetadata
 from lsst.afw.geom.testUtils import makeSipIwcToPixel, makeSipPixelToIwc
 from lsst.meas.astrom import (
+    OutlierRejectionControl,
     PolynomialTransform,
     ScaledPolynomialTransform,
     SipForwardTransform,
@@ -596,6 +597,109 @@ class ScaledPolynomialTransformFitterTestCase(lsst.utils.tests.TestCase):
         fittedPoly = lsst.meas.astrom.PolynomialTransform.convert(fitter.getTransform())
         self.assertFloatsAlmostEqual(fittedPoly.getXCoeffs(), truePoly.getXCoeffs(), rtol=1E-5, atol=1E-5)
         self.assertFloatsAlmostEqual(fittedPoly.getYCoeffs(), truePoly.getYCoeffs(), rtol=1E-5, atol=1E-5)
+
+    def makeNoisyMatches(self, nPoints, noise, err, nOutliers=0, offset=5.0):
+        """Make matches with a known linear relation, Gaussian scatter, and
+        some outliers at the start of the list.
+
+        Returns
+        -------
+        matches : `list` [`lsst.afw.table.ReferenceMatch`]
+            Matches with source IDs that are their indices.
+        wcs : `lsst.afw.geom.SkyWcs`
+            WCS that relates the reference positions to the sources.
+        """
+        cd = lsst.afw.geom.makeCdMatrix(scale=0.2*lsst.geom.arcseconds)
+        wcs = lsst.afw.geom.makeSkyWcs(crpix=lsst.geom.Point2D(1000, 1000),
+                                       crval=lsst.geom.SpherePoint(35.0, 10.0, lsst.geom.degrees),
+                                       cdMatrix=cd)
+        srcSchema = lsst.afw.table.SourceTable.makeMinimalSchema()
+        srcPosKey = lsst.afw.table.Point2DKey.addFields(srcSchema, "pos", "source position", "pix")
+        srcErrKey = lsst.afw.table.CovarianceMatrix2fKey.addFields(srcSchema, "pos",
+                                                                   ["x", "y"], ["pix", "pix"])
+        srcSchema.getAliasMap().set("slot_Centroid", "pos")
+        srcTable = lsst.afw.table.SourceTable.make(srcSchema)
+        refTable = lsst.afw.table.SimpleTable.make(lsst.afw.table.SimpleTable.makeMinimalSchema())
+        matches = []
+        for i in range(nPoints):
+            position = lsst.geom.Point2D(*np.random.uniform(0, 2000, size=2))
+            ref = refTable.makeRecord()
+            ref.setId(i)
+            ref.setCoord(wcs.pixelToSky(position))
+            src = srcTable.makeRecord()
+            src.setId(i)
+            shift = np.random.normal(0, noise, size=2) + (offset if i < nOutliers else 0.0)
+            src.set(srcPosKey, position + lsst.geom.Extent2D(*shift))
+            src.set(srcErrKey, np.array([[err**2, 0.0], [0.0, err**2]], dtype=np.float32))
+            matches.append(lsst.afw.table.ReferenceMatch(ref, src, 0.0))
+        return matches, wcs
+
+    def rejectOutliers(self, matches, wcs, nClipMin, nClipMax, nSigma=3.0):
+        """Run one iteration of an outlier-rejection loop.
+
+        Returns
+        -------
+        fitter : `ScaledPolynomialTransformFitter`
+            Fitter after outlier rejection.
+        nRejected : `int`
+            Number of matches that ``rejectOutliers`` says it rejected.
+        rejected : `list` [`int`]
+            Sorted source IDs of the matches flagged as rejected.
+        """
+        fitter = ScaledPolynomialTransformFitter.fromMatches(1, matches, wcs, 0.0)
+        ctrl = OutlierRejectionControl()
+        ctrl.nSigma = nSigma
+        ctrl.nClipMin = nClipMin
+        ctrl.nClipMax = nClipMax
+        fitter.fit()
+        fitter.updateModel()
+        fitter.updateIntrinsicScatter()
+        _, nRejected = fitter.rejectOutliers(ctrl)
+        return fitter, nRejected, sorted(r["src_id"] for r in fitter.getData() if r["rejected"])
+
+    def testRejectOutliers(self):
+        matches, wcs = self.makeNoisyMatches(60, noise=0.1, err=0.05, nOutliers=2)
+        _, nRejected, rejected = self.rejectOutliers(matches, wcs, nClipMin=0, nClipMax=10)
+        self.assertEqual(nRejected, 2)
+        self.assertEqual(rejected, [0, 1])
+
+    def testRejectOutliersTies(self):
+        """Test outlier rejection when matches have identical residuals."""
+        matches, wcs = self.makeNoisyMatches(60, noise=0.1, err=0.05, nOutliers=1)
+        # Duplicate an outlier and a good match.
+        matches += [matches[0], matches[7]]
+        for nClipMin, nClipMax, nSigma, expected in (
+            (0, 10, 3.0, [0, 0]),
+            (0, 1, 3.0, [0]),
+            (2, 10, 1000.0, [0, 0]),
+        ):
+            with self.subTest(nClipMin=nClipMin, nClipMax=nClipMax, nSigma=nSigma):
+                _, nRejected, rejected = self.rejectOutliers(matches, wcs, nClipMin, nClipMax, nSigma)
+                self.assertEqual(nRejected, len(expected))
+                self.assertEqual(rejected, expected)
+
+    def testRejectOutliersNotFinite(self):
+        """Test that residuals that cannot be ranked are reported."""
+        matches, wcs = self.makeNoisyMatches(60, noise=0.1, err=0.05)
+        src = matches[3].second
+        src.set(lsst.afw.table.Point2DKey(src.schema["pos"]), lsst.geom.Point2D(np.nan, np.nan))
+        with self.assertRaises(lsst.pex.exceptions.RuntimeError):
+            self.rejectOutliers(matches, wcs, nClipMin=0, nClipMax=10)
+
+    def testIntrinsicScatterIgnoresRejected(self):
+        """Test that rejected matches do not affect the intrinsic scatter."""
+        err = 0.1
+        matches, wcs = self.makeNoisyMatches(100, noise=0.2, err=err, nOutliers=5)
+        fitter, nRejected, _ = self.rejectOutliers(matches, wcs, nClipMin=0, nClipMax=10)
+        self.assertEqual(nRejected, 5)
+        fitter.fit()
+        fitter.updateModel()
+        residuals = np.array([(r["src_x"] - r["model_x"], r["src_y"] - r["model_y"])
+                              for r in fitter.getData() if not r["rejected"]])
+        # With identical errors for all matches the maximum likelihood
+        # solution is the measured variance less the measurement variance.
+        expected = np.sqrt(np.mean(residuals**2) - err**2)
+        self.assertFloatsAlmostEqual(fitter.updateIntrinsicScatter(), expected, rtol=1E-3)
 
     def testFromGrid(self):
         outOrder = 8

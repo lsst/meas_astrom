@@ -22,7 +22,10 @@
  * see <http://www.lsstcorp.org/LegalNotices/>.
  */
 
-#include <map>
+#include <algorithm>
+#include <cmath>
+#include <utility>
+#include <vector>
 
 #include "Eigen/LU"  // for determinant, even though it's a 2x2 that doesn't use actual LU implementation
 
@@ -341,6 +344,9 @@ double ScaledPolynomialTransformFitter::computeIntrinsicScatter() const {
         double varDiff = intrinsicVariance - this->_intrinsicScatter * this->_intrinsicScatter;
         double q = 0.0;
         for (auto &record : this->_data) {
+            if (this->_keys.rejected.isValid() && record.get(this->_keys.rejected)) {
+                continue;
+            }
             double x = record.get(this->_keys.output.getX()) - record.get(_keys.model.getX());
             double y = record.get(this->_keys.output.getY()) - record.get(_keys.model.getY());
             double cxx = this->_keys.outputErr.getElement(record, 0, 0) + varDiff;
@@ -377,14 +383,27 @@ std::pair<double, std::size_t> ScaledPolynomialTransformFitter::rejectOutliers(
                 pex::exceptions::LogicError,
                 (boost::format("Not enough values (%d) to clip %d.") % _data.size() % ctrl.nClipMin).str());
     }
-    std::map<double, afw::table::BaseRecord *> rankings;
+    // Squared residuals in units of sigma^2, in ascending order.  More than one record can have the same
+    // value.
+    std::vector<std::pair<double, afw::table::BaseRecord *>> rankings;
+    rankings.reserve(_data.size());
     for (auto &record : _data) {
         Eigen::Matrix2d cov = record.get(_keys.outputErr).cast<double>();
         Eigen::Vector2d d = (record.get(_keys.output) - record.get(_keys.model)).asEigen();
         double r2 = d.dot(cov.inverse() * d);
-        rankings.insert(std::make_pair(r2, &record));
+        if (std::isnan(r2)) {
+            throw LSST_EXCEPT(pex::exceptions::RuntimeError,
+                              (boost::format("Cannot rank the residual of source %d for outlier rejection; "
+                                             "its position, uncertainty or model is not valid.") %
+                               record.get(_keys.srcId))
+                                      .str());
+        }
+        rankings.emplace_back(r2, &record);
     }
-    auto cutoff = rankings.upper_bound(ctrl.nSigma * ctrl.nSigma);
+    std::stable_sort(rankings.begin(), rankings.end(),
+                     [](auto const &a, auto const &b) { return a.first < b.first; });
+    auto cutoff = std::upper_bound(rankings.begin(), rankings.end(), ctrl.nSigma * ctrl.nSigma,
+                                   [](double value, auto const &item) { return value < item.first; });
     int nClip = 0, nGood = 0;
     for (auto iter = rankings.begin(); iter != cutoff; ++iter) {
         iter->second->set(_keys.rejected, false);
