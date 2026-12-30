@@ -659,7 +659,7 @@ class MatcherProbabilistic:
                 if not any(chisq_good):
                     continue
                 try:
-                    chisq_sum = np.zeros(n_found, dtype=float)
+                    chisq_sum = np.full(n_found, np.nan, dtype=float)
                     chisq_sum[chisq_good] = np.nansum(chi[:, chisq_good] ** 2, axis=0)
                     idx_chisq_min = np.nanargmin(chisq_sum / n_finite)
                     n_finite = n_finite[idx_chisq_min]
