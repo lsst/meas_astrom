@@ -258,7 +258,8 @@ class FitTanSipWcsTask(pipeBase.Task):
         dx = np.array([ff.getX() - mm.second.getCentroid().getX() for ff, mm in zip(fit, matches)])
         dy = np.array([ff.getY() - mm.second.getCentroid().getY() for ff, mm in zip(fit, matches)])
         good = np.logical_not(rejected)
-        return (dx > self.config.rejSigma*dx[good].std()) | (dy > self.config.rejSigma*dy[good].std())
+        return ((np.abs(dx) > self.config.rejSigma*dx[good].std())
+                | (np.abs(dy) > self.config.rejSigma*dy[good].std()))
 
     def plotFit(self, matches, wcs, rejected):
         """Plot the fit

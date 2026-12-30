@@ -339,6 +339,21 @@ class SideLoadTestCases:
         for order in (4, 5):
             self.doTest("testQuadraticX", lambda x, y: (x + 1e-5*x**2, y), order=order)
 
+    def testRejectMatches(self):
+        """Test that outliers are rejected on both sides."""
+        if self.MatchClass is not afwTable.ReferenceMatch:
+            self.skipTest("The task supports reference matches only.")
+        task = FitTanSipWcsTask()
+        outliers = {3: (2.0, 0.0), 10: (-2.0, 0.0), 200: (0.0, 2.0), 300: (0.0, -2.0)}
+        rng = np.random.RandomState(5)
+        for i, match in enumerate(self.matches):
+            offset = lsst.geom.Extent2D(*(outliers[i] if i in outliers else rng.uniform(-0.1, 0.1, 2)))
+            match.second.set(self.srcCentroidKey, match.second.getCentroid() + offset)
+        known = np.zeros(len(self.matches), dtype=bool)
+        known[list(outliers)] = True
+        rejected = task.rejectMatches(self.matches, self.tanWcs, known)
+        self.assertEqual(set(np.flatnonzero(rejected)), set(outliers))
+
     def testRadial(self):
         """Add radial distortion"""
         radialTransform = afwGeom.makeRadialTransform([0, 1.01, 1e-8])
