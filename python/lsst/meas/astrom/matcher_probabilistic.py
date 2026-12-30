@@ -355,7 +355,9 @@ class MatchProbabilisticConfig(pexConfig.Config):
     )
     columns_target_err = pexConfig.ListField(
         dtype=str,
-        doc='Target table columns with standard errors (sigma) corresponding to columns_ref_meas',
+        doc='Target table columns with standard errors (sigma) corresponding to columns_ref_meas.'
+            ' If the coordinates are spherical, the error of the longitude must be an angle on the sky,'
+            ' that is the error of the longitude multiplied by the cosine of the latitude.',
     )
     columns_target_select_true = pexConfig.ListField(
         dtype=str,
@@ -604,6 +606,22 @@ class MatcherProbabilistic:
             target.catalog[col][target.extras.select] for col in config.columns_target_err
         ])
 
+        # The errors of a longitude are angles on the sky, and differences of
+        # longitudes are periodic.
+        row_longitude = None
+        if coords_spherical and (target.column_coord1 in config.columns_target_meas):
+            row_longitude = list(config.columns_target_meas).index(target.column_coord1)
+            period_longitude = 360./config.coord_format.coords_target_factor
+            errors_target[row_longitude] /= np.cos(np.radians(coords_target[1]))
+
+        def compute_chi(idxs_target, values_ref):
+            difference = data_target[:, idxs_target] - values_ref
+            if row_longitude is not None:
+                difference[row_longitude] -= period_longitude*np.round(
+                    difference[row_longitude]/period_longitude
+                )
+            return difference/errors_target[:, idxs_target]
+
         exceptions = {}
         # The kdTree uses len(inputs) as a sentinel value for no match
         matched_target = {n_target_select, }
@@ -619,7 +637,7 @@ class MatcherProbabilistic:
         order = order[matched_ref]
         idx_first = idxs_target_select[order, 0]
         data_ref_matched = data_ref[:, matched_ref]
-        chi_0 = (data_target[:, idx_first] - data_ref_matched)/errors_target[:, idx_first]
+        chi_0 = compute_chi(idx_first, data_ref_matched)
         chi_finite_0 = np.isfinite(chi_0)
         n_finite_0 = np.sum(chi_finite_0, axis=0)
         chi_0[~chi_finite_0] = 0
@@ -649,9 +667,7 @@ class MatcherProbabilistic:
                 if n_found == 0:
                     continue
                 # This is an ndarray of n_found rows x len(data_ref/target) columns
-                chi = (
-                    data_target[:, found] - data_ref_matched[:, index_n].reshape((n_meas, 1))
-                )/errors_target[:, found]
+                chi = compute_chi(found, data_ref_matched[:, index_n].reshape((n_meas, 1)))
                 finite = np.isfinite(chi)
                 n_finite = np.sum(finite, axis=0)
                 # Require some number of finite chi_sq to match
