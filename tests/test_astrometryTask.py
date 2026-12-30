@@ -246,6 +246,129 @@ class TestAstrometricSolver(lsst.utils.tests.TestCase):
             self.assertAlmostEqual(cm.exception.metadata["distMean"], 10.0)
             self.assertEqual(cm.exception.metadata["maxMeanDist"], config.maxMeanDistanceArcsec)
 
+    def testNanDistance(self):
+        """Test that a fit without a valid mean distance is a failure.
+        """
+        catalog = self.makeSourceCat(self.tanWcs, self._makeSourceCatalogSchema())
+        self.exposure.metadata["SFM_ASTROM_OFFSET_MEAN"] = np.nan
+        self.exposure.metadata["SFM_ASTROM_OFFSET_MEDIAN"] = np.nan
+        task = AstrometryTask(refObjLoader=self.refObjLoader)
+        with self.assertRaises(exceptions.BadAstrometryFit):
+            task.check(self.exposure, catalog, len(catalog))
+        self.assertIsNone(self.exposure.wcs)
+
+    def _solveWithFaintSources(self, nFailures, shift=0.0, wrongMatches=False):
+        """Fit with a third of the sources fainter than all references.
+
+        Parameters
+        ----------
+        nFailures : `int`
+            How often the matcher fails before it works.
+        shift : `float`, optional
+            Magnitudes by which clouds dim all sources.
+        wrongMatches : `bool`, optional
+            Move the sources of the matches by 10 arcsec in place of raising
+            an exception?
+
+        Returns
+        -------
+        catalog : `lsst.afw.table.SourceCatalog`
+            All sources.
+        nFaint : `int`
+            Number of sources that are fainter than all references.
+        calls : `list` [`tuple`]
+            The number of sources and the start WCS of each call of the
+            matcher.
+        """
+        catalog = self.makeSourceCat(self.tanWcs, self._makeSourceCatalogSchema())
+        refFlux = catalog["slot_PsfFlux_instFlux"].copy()
+        refFlux[0: 4] /= 1000.0
+        faint = np.arange(len(catalog)) % 3 == 0
+        catalog["slot_PsfFlux_instFlux"] = np.where(faint, 1e-3*refFlux.min(), refFlux)*10**(-0.4*shift)
+        catalog["slot_PsfFlux_instFluxErr"] = catalog["slot_PsfFlux_instFlux"]/100
+        visitInfo = afwImage.VisitInfo(exposureTime=1.0, date=self.exposure.visitInfo.date)
+        self.exposure.info.setVisitInfo(visitInfo)
+
+        config = AstrometryTask.ConfigClass()
+        config.sourceSelector["science"].doCentroidErrorLimit = False
+        config.doMagnitudeOutlierRejection = False
+        config.doFiducialZeroPointCull = True
+        config.filterMap = {"r": "r"}
+        # The reference fluxes are in nJy. The brightest and the faintest
+        # reference are not beyond the limits.
+        config.fiducialZeroPoint = {"r": 31.4}
+        task = AstrometryTask(config=config, refObjLoader=self.refObjLoader)
+        calls = []
+        matchAndFit = task._matchAndFitWcs
+
+        def spy(**kwargs):
+            calls.append((len(kwargs["goodSourceCat"]), kwargs["wcs"]))
+            if len(calls) > nFailures:
+                return matchAndFit(**kwargs)
+            if not wrongMatches:
+                raise exceptions.MatcherFailure(f"failure {len(calls)}")
+            result = matchAndFit(**kwargs)
+            for match in result.matches:
+                match.distance = (10*u.arcsecond).to_value(u.radian)
+                match.second.setCoord(match.first.getCoord().offset(0*lsst.geom.degrees,
+                                                                    10*lsst.geom.arcseconds))
+            return result
+
+        with unittest.mock.patch.object(task, "_matchAndFitWcs", side_effect=spy):
+            try:
+                task.solve(self.exposure, catalog)
+            finally:
+                self.calls = calls
+        return catalog, np.count_nonzero(faint), calls
+
+    def testFaintSourcesKept(self):
+        """Test that sources beyond the limits of the references are used if
+        the fit works with them.
+        """
+        catalog, nFaint, calls = self._solveWithFaintSources(nFailures=0)
+        self.assertEqual({size for size, _ in calls}, {len(catalog)})
+
+    def testFaintSourcesRemovedAfterFailure(self):
+        """Test that sources beyond the limits of the references are left out
+        if the fit fails with them.
+        """
+        startWcs = self.exposure.wcs
+        catalog, nFaint, calls = self._solveWithFaintSources(nFailures=1)
+        self.assertEqual(calls[0][0], len(catalog))
+        # The two references at the limits are lost too.
+        self.assertGreaterEqual(calls[1][0], len(catalog) - nFaint - 2)
+        self.assertLessEqual(calls[1][0], len(catalog) - nFaint)
+        self.assertEqual(calls[1][1], startWcs)
+        self.assertWcsAlmostEqualOverBBox(self.tanWcs, self.exposure.wcs, self.bbox,
+                                          maxDiffSky=0.002*lsst.geom.arcseconds, maxDiffPix=0.02)
+        # All sources get new coordinates, also those that were left out.
+        self.assertTrue(np.all(np.isfinite(catalog["coord_ra"])))
+
+    def testFaintSourcesRemovedAfterBadFit(self):
+        """Test that a fit with a large distance of the matches counts as a
+        failure.
+        """
+        # A fit has up to three iterations.
+        catalog, nFaint, calls = self._solveWithFaintSources(nFailures=3, wrongMatches=True)
+        self.assertEqual([size for size, _ in calls[:3]], [len(catalog)]*3)
+        self.assertLessEqual(calls[3][0], len(catalog) - nFaint)
+        self.assertLess(self.exposure.metadata["SFM_ASTROM_OFFSET_MEAN"], 0.01)
+
+    def testFaintSourcesBothFail(self):
+        """Test the failure of both fits."""
+        with self.assertRaisesRegex(exceptions.MatcherFailure, "failure 2"):
+            self._solveWithFaintSources(nFailures=2)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIsNone(self.exposure.wcs)
+
+    def testAllSourcesFaint(self):
+        """Test that thick clouds, which put all sources beyond the limits,
+        do not cause another failure than that of the matcher.
+        """
+        with self.assertRaisesRegex(exceptions.MatcherFailure, "failure 1"):
+            self._solveWithFaintSources(nFailures=1, shift=20.0)
+        self.assertEqual(len(self.calls), 1)
+
     def testMatcherFails(self):
         """Test that a matcher exception has additional metadata attached.
         """
@@ -327,6 +450,43 @@ class TestMagnitudeOutliers(lsst.utils.tests.TestCase):
 
         # We should lose the 4 outliers we created.
         self.assertEqual(len(matchesOut), len(matchesIn) - 4)
+
+
+class TestFiducialZeroPointCulling(lsst.utils.tests.TestCase):
+    def testSourcesBeyondReferences(self):
+        """Test that sources beyond the magnitude limits of the reference
+        catalog are removed.
+        """
+        config = AstrometryTask.ConfigClass()
+        config.filterMap = {"r": "r"}
+        config.fiducialZeroPoint = {"r": 28.0}
+        task = AstrometryTask(config=config, refObjLoader=None)
+        exposureTime = 30.0
+
+        refSchema = afwTable.SimpleTable.makeMinimalSchema()
+        refSchema.addField("r_flux", "D")
+        refCat = afwTable.SimpleCatalog(refSchema)
+        refCat.resize(51)
+        refCat["r_flux"] = (np.linspace(15.0, 20.0, 51)*u.ABmag).to_value(u.nJy)
+
+        srcSchema = afwTable.SourceTable.makeMinimalSchema()
+        srcSchema.addField("base_PsfFlux_instFlux", "D")
+        sourceCat = afwTable.SourceCatalog(srcSchema)
+        sourceMag = np.linspace(14.05, 23.95, 100)
+        sourceCat.resize(len(sourceMag))
+        sourceCat["base_PsfFlux_instFlux"] = (
+            exposureTime*10**(-0.4*(sourceMag - config.fiducialZeroPoint["r"]))
+        )
+        sourceCat["id"] = np.arange(len(sourceMag))
+
+        refCull, sourceCull = task._do_fiducial_zeropoint_culling("r", "r_flux", refCat, sourceCat,
+                                                                  exposureTime)
+        self.assertEqual(len(refCull), len(refCat))
+        self.assertFloatsEqual(sourceCull["id"], np.flatnonzero((sourceMag > 15.0) & (sourceMag < 20.0)))
+        # The fitter updates the coordinates of the full catalog, so the
+        # records must be the same.
+        sourceCat["coord_ra"] = 1.0
+        self.assertFloatsEqual(np.array([record["coord_ra"].asRadians() for record in sourceCull]), 1.0)
 
 
 class MemoryTester(lsst.utils.tests.MemoryTestCase):

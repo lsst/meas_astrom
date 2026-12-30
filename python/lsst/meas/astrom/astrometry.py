@@ -330,13 +330,20 @@ class AstrometryTask(RefMatchTask):
         refSelection = self.referenceSelector.run(load_result.refCat, exposure=exposure)
         refCat = refSelection.sourceCat
 
+        # Sources that are fainter than all references can make the matcher
+        # fail. But their magnitudes are only right for a clear sky, so with
+        # clouds a cut also removes sources that have a reference. Leave them
+        # out only if the fit with all sources fails.
+        goodSourceCats = [sourceSelection.sourceCat]
         if self.config.doFiducialZeroPointCull:
-            refCat, sourceSelection.sourceCat = self._do_fiducial_zeropoint_culling(
+            refCat, culledSourceCat = self._do_fiducial_zeropoint_culling(
                 band,
                 load_result.fluxField,
                 refCat, sourceSelection.sourceCat,
                 exposure.visitInfo.getExposureTime()
             )
+            if 0 < len(culledSourceCat) < len(sourceSelection.sourceCat):
+                goodSourceCats.append(culledSourceCat)
 
         # Some operations below require catalog contiguity, which is not
         # guaranteed from the source selector.
@@ -354,45 +361,42 @@ class AstrometryTask(RefMatchTask):
                 title="Reference catalog",
             )
 
-        result = pipeBase.Struct(matchTolerance=None)
-        maxMatchDistance = np.inf
-        i = 0
-        while (maxMatchDistance > self.config.minMatchDistanceArcSec and i < self.config.maxIter):
-            i += 1
+        initialWcs = exposure.wcs
+        for goodSourceCat in goodSourceCats:
+            isLast = goodSourceCat is goodSourceCats[-1]
             try:
-                result = self._matchAndFitWcs(
+                result = self._iterateMatchAndFit(
+                    exposure=exposure,
                     refCat=refCat,
                     sourceCat=sourceCat,
-                    goodSourceCat=sourceSelection.sourceCat,
+                    goodSourceCat=goodSourceCat,
                     refFluxField=load_result.fluxField,
-                    bbox=exposure.getBBox(),
-                    wcs=exposure.wcs,
-                    exposure=exposure,
-                    matchTolerance=result.matchTolerance,
                 )
-                exposure.setWcs(result.wcs)
             except exceptions.AstrometryError as e:
-                e._metadata['iterations'] = i
-                sourceCat["coord_ra"] = np.nan
-                sourceCat["coord_dec"] = np.nan
-                exposure.setWcs(None)
-                self.log.error("Failure fitting astrometry. %s: %s", type(e).__name__, e)
-                raise
-
-            result.stats = self._computeMatchStatsOnSky(result.matches)
-            maxMatchDistance = result.stats.maxMatchDist.asArcseconds()
-            distMean = result.stats.distMean.asArcseconds()
-            distStdDev = result.stats.distStdDev.asArcseconds()
-            self.log.info("Astrometric fit iteration %d: found %d matches with mean separation "
-                          "= %0.3f +- %0.3f arcsec; max match distance = %0.3f arcsec.",
-                          i, len(result.matches), distMean, distStdDev, maxMatchDistance)
+                if isLast:
+                    sourceCat["coord_ra"] = np.nan
+                    sourceCat["coord_dec"] = np.nan
+                    exposure.setWcs(None)
+                    self.log.error("Failure fitting astrometry. %s: %s", type(e).__name__, e)
+                    raise
+                reason = f"{type(e).__name__}: {e}"
+            else:
+                # The check method refuses fits with a larger distance.
+                distMean = result.stats.distMean.asArcseconds()
+                if isLast or distMean <= self.config.maxMeanDistanceArcsec:
+                    break
+                reason = f"mean separation of the matches is {distMean:0.3f} arcsec"
+            self.log.info("Failure fitting astrometry with all %d sources (%s). Trying again with the %d "
+                          "sources within the magnitude limits of the reference catalog.",
+                          len(goodSourceCat), reason, len(goodSourceCats[-1]))
+            exposure.setWcs(initialWcs)
 
         # If fitter converged, record the scatter in the exposure metadata
         # even if the fit was deemed a failure according to the value of
         # the maxMeanDistanceArcsec config.
         md = exposure.getMetadata()
-        md['SFM_ASTROM_OFFSET_MEAN'] = distMean
-        md['SFM_ASTROM_OFFSET_STD'] = distStdDev
+        md['SFM_ASTROM_OFFSET_MEAN'] = result.stats.distMean.asArcseconds()
+        md['SFM_ASTROM_OFFSET_STD'] = result.stats.distStdDev.asArcseconds()
         md['SFM_ASTROM_OFFSET_MEDIAN'] = result.scatterOnSky.asArcseconds()
 
         if self.usedKey:
@@ -412,6 +416,64 @@ class AstrometryTask(RefMatchTask):
             scatterOnSky=result.scatterOnSky,
             matchMeta=matchMeta,
         )
+
+    def _iterateMatchAndFit(self, exposure, refCat, sourceCat, goodSourceCat, refFluxField):
+        """Match sources to references and fit the WCS until the matches are
+        close enough or the largest number of iterations is reached.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.Exposure`
+            The exposure whose WCS is to be fit; its WCS is updated in each
+            iteration.
+        refCat : `lsst.afw.table.SimpleCatalog`
+            Catalog of reference objects.
+        sourceCat : `lsst.afw.table.SourceCatalog`
+            All sources of the exposure; the fitter updates their coordinates.
+        goodSourceCat : `lsst.afw.table.SourceCatalog`
+            The records of ``sourceCat`` to be matched.
+        refFluxField : `str`
+            Name of the flux field used in the reference catalog.
+
+        Returns
+        -------
+        result : `lsst.pipe.base.Struct`
+            Result of `_matchAndFitWcs` for the last iteration, and in
+            ``stats`` the distances of its matches.
+
+        Raises
+        ------
+        AstrometryError
+            Raised if the matcher or the fitter fails.
+        """
+        result = pipeBase.Struct(matchTolerance=None)
+        maxMatchDistance = np.inf
+        i = 0
+        while (maxMatchDistance > self.config.minMatchDistanceArcSec and i < self.config.maxIter):
+            i += 1
+            try:
+                result = self._matchAndFitWcs(
+                    refCat=refCat,
+                    sourceCat=sourceCat,
+                    goodSourceCat=goodSourceCat,
+                    refFluxField=refFluxField,
+                    bbox=exposure.getBBox(),
+                    wcs=exposure.wcs,
+                    exposure=exposure,
+                    matchTolerance=result.matchTolerance,
+                )
+            except exceptions.AstrometryError as e:
+                e._metadata['iterations'] = i
+                raise
+            exposure.setWcs(result.wcs)
+
+            result.stats = self._computeMatchStatsOnSky(result.matches)
+            maxMatchDistance = result.stats.maxMatchDist.asArcseconds()
+            self.log.info("Astrometric fit iteration %d: found %d matches with mean separation "
+                          "= %0.3f +- %0.3f arcsec; max match distance = %0.3f arcsec.",
+                          i, len(result.matches), result.stats.distMean.asArcseconds(),
+                          result.stats.distStdDev.asArcseconds(), maxMatchDistance)
+        return result
 
     def load_reference_catalog(self, exposure, exposure_region=None):
         """Load the reference catalog.
@@ -478,11 +540,12 @@ class AstrometryTask(RefMatchTask):
             reference objects is greater than
             ``self.config.maxMeanDistanceArcsec``.
         """
-        # Poor quality fits are a failure.
+        # Poor quality fits are a failure, and so are those without a valid
+        # distance.
         md = exposure.getMetadata()
         distMean = md['SFM_ASTROM_OFFSET_MEAN']
         distMedian = md['SFM_ASTROM_OFFSET_MEDIAN']
-        if distMean > self.config.maxMeanDistanceArcsec:
+        if not distMean <= self.config.maxMeanDistanceArcsec:
             exception = exceptions.BadAstrometryFit(nMatches=nMatches, distMean=distMean,
                                                     maxMeanDist=self.config.maxMeanDistanceArcsec,
                                                     distMedian=distMedian)
@@ -712,18 +775,19 @@ class AstrometryTask(RefMatchTask):
         refFluxField : `str`
             Name of the flux field used in the reference catalog.
         refCat : `lsst.afw.table.SimpleCatalog`
-            Catalog of reference objects to be passed to the matcher. Modified
-            in place.
+            Catalog of reference objects.
         sourceCat : `lsst.afw.table.SourceCatalog`
-            Catalog of observed sources to be passed to the matcher. Modified
-            in place.
+            Catalog of observed sources.
         expTime : `float`
             Exposure time of the observation being calibrated.
 
         Returns
         -------
-        refColorDelta : `float`
-            The median color difference.
+        refCat : `lsst.afw.table.SimpleCatalog`
+            The reference objects within the magnitude limits of the sources.
+        sourceCat : `lsst.afw.table.SourceCatalog`
+            The sources within the magnitude limits of the references. These
+            are the records of the input catalog and not copies.
         """
         nRefCatPreCull = len(refCat)
         nSelectedSourceCat = len(sourceCat)
@@ -770,11 +834,13 @@ class AstrometryTask(RefMatchTask):
         refMagMax = np.nanmax(refMag)
         # Now make sure source cat doesn't extend beyond refCat limits.
         goodSources = ((psfMag < refMagMax - refColorDelta) & (psfMag > refMagMin - refColorDelta))
-        if len(goodSources) < np.sum(goodSources):
-            sourceCat = sourceCat[goodSources].copy(deep=True)
-        nSelectedSourceCat = len(sourceCat)
-        self.log.debug("Number of sources = %d;  Number of refs = %d; refs/source = %.2f.",
-                       nSelectedSourceCat, nRefCatPreCull, nRefCatPreCull/nSelectedSourceCat)
+        if not np.all(goodSources):
+            # The records must be those of the full catalog and not copies,
+            # because the fitter updates the coordinates of the full catalog
+            # and the matches refer to these records.
+            sourceCat = sourceCat[goodSources]
+        self.log.debug("Number of sources within the limits of the reference catalog = %d of %d.",
+                       len(sourceCat), nSelectedSourceCat)
 
         self.log.info("Final: Selected %d/%d reference sources based on fiducial zeropoint culling. "
                       "Mag range in %s = (%.2f, %.2f)", len(refCat), nRefCatPreCull,
