@@ -60,6 +60,8 @@ class BadAstrometryFit(AstrometryError):
     ----------
     distMean : `float`
         Mean on-sky separation of matched sources, in arcseconds.
+    maxMeanDist : `float`
+        Largest mean separation that is accepted, in arcseconds.
     distMedian : `float`
         Median on-sky separation of matched sources, in arcseconds.
     """
@@ -67,7 +69,7 @@ class BadAstrometryFit(AstrometryError):
         msg = f'Poor quality astrometric fit, {distMean}" > {maxMeanDist}"'
         super().__init__(msg, **kwargs)
         self._metadata["distMean"] = distMean
-        self._metadata["maxMeanDist"] = distMean
+        self._metadata["maxMeanDist"] = maxMeanDist
         self._metadata["distMedian"] = distMedian
 
 

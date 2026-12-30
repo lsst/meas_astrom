@@ -234,7 +234,7 @@ class TestAstrometricSolver(lsst.utils.tests.TestCase):
         )
         with unittest.mock.patch("lsst.meas.astrom.AstrometryTask._matchAndFitWcs",
                                  return_value=result, autospec=True):
-            with self.assertRaises(exceptions.BadAstrometryFit):
+            with self.assertRaises(exceptions.BadAstrometryFit) as cm:
                 config = AstrometryTask.ConfigClass()
                 config.sourceSelector["science"].doCentroidErrorLimit = False
                 task = AstrometryTask(config=config, refObjLoader=self.refObjLoader)
@@ -243,6 +243,8 @@ class TestAstrometricSolver(lsst.utils.tests.TestCase):
             self.assertIsNone(self.exposure.wcs)
             self.assertTrue(np.all(np.isnan(catalog["coord_ra"])))
             self.assertTrue(np.all(np.isnan(catalog["coord_dec"])))
+            self.assertAlmostEqual(cm.exception.metadata["distMean"], 10.0)
+            self.assertEqual(cm.exception.metadata["maxMeanDist"], config.maxMeanDistanceArcsec)
 
     def testMatcherFails(self):
         """Test that a matcher exception has additional metadata attached.
