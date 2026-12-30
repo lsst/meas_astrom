@@ -230,7 +230,8 @@ class RefitPointingTask(Task):
                 # We just need some semi-arbitrary point on the sky that lets
                 # extract the camera geometry part of a raw WCS.  Might be
                 # helpful to have it in the right hemisphere, but otherwise it
-                # shouldn't matter.
+                # shouldn't matter.  All detectors must use the same point,
+                # including those that are rejected below.
                 start_boresight = target_wcs.pixelToSky(Point2D(0.0, 0.0))
             # Make a raw-like WCS at the arbitrary boresight and orientation.
             start_wcs = createInitialSkyWcsFromBoresight(
@@ -263,9 +264,6 @@ class RefitPointingTask(Task):
             record.set(self._detector_pointing_residual_key, detector_pointing_residual)
             if detector_pointing_residual > self._rejection_threshold:
                 record.set(self._rejected_key, True)
-                if not detectors_kept:
-                    # This was the first detector we saw; need to reset.
-                    start_boresight = None
                 self.log.warning(
                     'Dropping detector %d with detector pointing residual %0.2g" from pointing fit.',
                     detector_id,
