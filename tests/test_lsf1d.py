@@ -21,6 +21,8 @@
 #
 import unittest
 
+import numpy as np
+
 import lsst.utils.tests
 import lsst.pex.exceptions
 import lsst.meas.astrom.sip as sip
@@ -137,6 +139,16 @@ class Lsf1dTestCase(unittest.TestCase):
         self.assertAlmostEqual(lsf.valueAt(x[0]), y[0], 1)
         self.assertAlmostEqual(lsf.valueAt(x[1]), y[1], 1)
         self.assertAlmostEqual(lsf.valueAt(x[2]), y[2], 1)
+
+    def testErrors(self):
+        """Compare the uncertainties with the inverse of the normal matrix"""
+        x = np.linspace(-1, 3, 20)
+        s = np.linspace(0.1, 0.3, 20)
+        order = 4
+        lsf = sip.LeastSqFitter1dPoly(x, 1 + x**2, s, order)
+        design = np.vander(x, order, increasing=True)/s[:, np.newaxis]
+        expected = np.sqrt(np.diag(np.linalg.inv(design.T @ design)))
+        np.testing.assert_allclose(lsf.getErrors(), expected, rtol=1e-10)
 
 
 class MemoryTester(lsst.utils.tests.MemoryTestCase):

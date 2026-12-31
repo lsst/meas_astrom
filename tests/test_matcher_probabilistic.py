@@ -21,9 +21,13 @@
 
 
 import unittest
+
+import astropy.table
+import numpy as np
+
 import lsst.utils.tests
 
-from lsst.meas.astrom import MatchProbabilisticConfig
+from lsst.meas.astrom import MatcherProbabilistic, MatchProbabilisticConfig
 
 
 class MatchProbabilisticConfigTestCase(lsst.utils.tests.TestCase):
@@ -57,6 +61,76 @@ class MatchProbabilisticConfigTestCase(lsst.utils.tests.TestCase):
             with self.assertRaises(ValueError, msg=f"expected {name} failure"):
                 config.validate()
         self.config_good.validate()
+
+
+class MatcherProbabilisticTestCase(lsst.utils.tests.TestCase):
+    """MatcherProbabilistic test case."""
+    error = 0.02/3600
+
+    def match(self, ref, target, **kwargs):
+        """Match catalogs with coordinates in degrees, given as dictionaries.
+
+        The errors of the coordinates are ``self.error``, on the sky.
+        """
+        target["ra_err"] = target["dec_err"] = np.full(len(target["ra"]), self.error)
+        columns = [name for name in ref if f"{name}_err" in target]
+        config = MatchProbabilisticConfig(
+            column_ref_order="order",
+            columns_ref_meas=columns,
+            columns_target_meas=columns,
+            columns_target_err=[f"{name}_err" for name in columns],
+            **kwargs
+        )
+        config.coord_format.column_target_coord1 = "ra"
+        config.coord_format.column_target_coord2 = "dec"
+        ref["order"] = np.arange(len(ref["ra"]))
+        result, _, exceptions = MatcherProbabilistic(config).match(
+            astropy.table.Table(ref), astropy.table.Table(target)
+        )
+        self.assertEqual(exceptions, {})
+        return result
+
+    def test_longitude_error(self):
+        """Test that chi^2 uses the distance on the sky at any declination."""
+        dec = np.array([0.0, -30.0, 60.0, -80.0])
+        ra = np.full(len(dec), 30.0)
+        offset = 3*self.error/np.cos(np.radians(dec))
+        # One candidate each, and a second one that is farther away.
+        result = self.match({"ra": ra, "dec": dec}, {"ra": ra + offset, "dec": dec})
+        self.assertFloatsAlmostEqual(np.array(result["match_chi2"]), 9.0, rtol=1e-6)
+        result = self.match(
+            {"ra": ra, "dec": dec},
+            {"ra": np.concatenate([ra + offset, ra]), "dec": np.concatenate([dec, dec + 4*self.error])},
+        )
+        self.assertFloatsEqual(np.array(result["match_row"]), np.arange(len(dec)))
+        self.assertFloatsAlmostEqual(np.array(result["match_chi2"]), 9.0, rtol=1e-6)
+
+    def test_longitude_wrap(self):
+        """Test matches across zero right ascension."""
+        result = self.match(
+            {"ra": np.array([0.5*self.error]), "dec": np.array([0.0])},
+            {"ra": np.array([360 - 0.5*self.error, 20.5*self.error]), "dec": np.zeros(2)},
+        )
+        self.assertEqual(result["match_row"][0], 0)
+        self.assertFloatsAlmostEqual(result["match_chi2"][0], 1.0, rtol=1e-6)
+
+    def test_finite_min(self):
+        """Test that a candidate with too few finite measurements is not
+        preferred to a valid one.
+        """
+        result = self.match(
+            {"ra": np.array([30.0]), "dec": np.array([0.0]), "flux": np.array([100.0])},
+            {
+                "ra": np.array([30.0, 30.0]),
+                "dec": np.array([self.error, 0.0]),
+                "flux": np.array([101.0, np.nan]),
+                "flux_err": np.array([1.0, 1.0]),
+            },
+            match_n_finite_min=3,
+        )
+        self.assertEqual(result["match_row"][0], 0)
+        self.assertEqual(result["match_n_chi2_finite"][0], 3)
+        self.assertFloatsAlmostEqual(result["match_chi2"][0], 2.0, rtol=1e-6)
 
 
 class MemoryTester(lsst.utils.tests.MemoryTestCase):

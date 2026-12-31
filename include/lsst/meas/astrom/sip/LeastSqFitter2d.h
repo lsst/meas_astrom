@@ -235,8 +235,7 @@ template <class FittingFunc>
 Eigen::MatrixXd LeastSqFitter2d<FittingFunc>::getErrors() {
     Eigen::ArrayXd variance(_nPar);
     for (int i = 0; i < _nPar; ++i) {
-        variance[i] = _svd.matrixV().row(i).dot(
-                (_svd.singularValues().array().inverse().square() * _svd.matrixV().col(i).array()).matrix());
+        variance[i] = (_svd.matrixV().row(i).transpose().array() / _svd.singularValues().array()).square().sum();
     }
     return expandParams(variance.sqrt().matrix());
 }

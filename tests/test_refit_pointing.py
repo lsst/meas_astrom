@@ -20,11 +20,14 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import unittest
+
+import numpy as np
+
 import lsst.utils.tests
 
 from lsst.afw.geom import makeModifiedWcs, makeTransform
 from lsst.afw.table import ExposureTable, ExposureCatalog
-from lsst.geom import AffineTransform, LinearTransform, Box2D, SpherePoint, degrees
+from lsst.geom import AffineTransform, Extent2D, LinearTransform, Box2D, SpherePoint, degrees
 from lsst.meas.astrom.refit_pointing import RefitPointingConfig, RefitPointingTask
 from lsst.obs.base.yamlCamera import makeCamera
 from lsst.obs.base.utils import createInitialSkyWcsFromBoresight
@@ -153,6 +156,43 @@ class RefitPointingTestCase(lsst.utils.tests.TestCase):
                 test_vec = test_point.getVector()
                 self.assertTrue(result.regions.visit_region.contains(test_vec))
                 self.assertTrue(result.regions.detector_regions[record.getId()].contains(test_vec))
+
+    def test_rejected_first(self):
+        """Test that the residuals do not depend on the order of the detectors
+        when one of them is rejected from the fit.
+        """
+        boresight = SpherePoint(45.0, 60.0, degrees)
+        orientation = 30.0*degrees
+        bad_id = self.camera[0].getId()
+        residuals = []
+        for detectors in (list(self.camera), list(self.camera)[::-1]):
+            schema = ExposureTable.makeMinimalSchema()
+            task = RefitPointingTask(schema=schema)
+            catalog = ExposureCatalog(schema)
+            for detector in detectors:
+                record = catalog.addNew()
+                record.setId(detector.getId())
+                record.setBBox(detector.getBBox())
+                wcs = createInitialSkyWcsFromBoresight(boresight, orientation, detector)
+                if detector.getId() == bad_id:
+                    # Stretch the detector about its center, to move the
+                    # corners by more than the threshold for the rejection
+                    # from the fit, but less than that for removing the WCS.
+                    bbox = Box2D(detector.getBBox())
+                    center = Extent2D(bbox.getCenter())
+                    radius = np.hypot(*bbox.getDimensions())/2
+                    scale = 20/(radius*wcs.getPixelScale(bbox.getCenter()).asArcseconds())
+                    linear = LinearTransform.makeScaling(1 + scale, 1 - scale)
+                    stretch = AffineTransform(linear, center - linear(center))
+                    wcs = makeModifiedWcs(makeTransform(stretch), wcs, False)
+                record.setWcs(wcs)
+            task.run(catalog=catalog, camera=self.camera)
+            record = catalog.find(bad_id)
+            self.assertTrue(record["wcs_detector_pointing_rejected"])
+            self.assertIsNotNone(record.getWcs())
+            residuals.append(record["wcs_visit_pointing_residual"].asArcseconds())
+        self.assertFloatsAlmostEqual(residuals[0], 20.0, rtol=0.05)
+        self.assertFloatsAlmostEqual(residuals[0], residuals[1], rtol=1e-6)
 
 
 class MemoryTester(lsst.utils.tests.MemoryTestCase):
