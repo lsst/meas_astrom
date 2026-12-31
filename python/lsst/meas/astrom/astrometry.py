@@ -468,6 +468,7 @@ class AstrometryTask(RefMatchTask):
             exposure.setWcs(result.wcs)
 
             result.stats = self._computeMatchStatsOnSky(result.matches)
+            result.matchTolerance.maxMatchDist = result.stats.maxMatchDist
             maxMatchDistance = result.stats.maxMatchDist.asArcseconds()
             self.log.info("Astrometric fit iteration %d: found %d matches with mean separation "
                           "= %0.3f +- %0.3f arcsec; max match distance = %0.3f arcsec.",

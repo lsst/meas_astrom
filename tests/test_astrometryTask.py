@@ -36,7 +36,7 @@ import lsst.afw.table as afwTable
 import lsst.afw.image as afwImage
 import lsst.meas.base as measBase
 from lsst.meas.algorithms.testUtils import MockReferenceObjectLoaderFromFiles
-from lsst.meas.astrom import AstrometryTask, exceptions
+from lsst.meas.astrom import AstrometryTask, MatchTolerance, exceptions
 import lsst.pipe.base as pipeBase
 
 
@@ -230,7 +230,7 @@ class TestAstrometricSolver(lsst.utils.tests.TestCase):
             matches=matches,
             wcs=self.exposure.wcs,
             scatterOnSky=20.0*lsst.geom.arcseconds,
-            matchTolerance=None
+            matchTolerance=MatchTolerance()
         )
         with unittest.mock.patch("lsst.meas.astrom.AstrometryTask._matchAndFitWcs",
                                  return_value=result, autospec=True):
@@ -256,6 +256,38 @@ class TestAstrometricSolver(lsst.utils.tests.TestCase):
         with self.assertRaises(exceptions.BadAstrometryFit):
             task.check(self.exposure, catalog, len(catalog))
         self.assertIsNone(self.exposure.wcs)
+
+    def testMatchTolerance(self):
+        """Test that the largest distance of a match follows the scatter of
+        the previous iteration.
+        """
+        config = AstrometryTask.ConfigClass()
+        config.sourceSelector["science"].doCentroidErrorLimit = False
+        config.doMagnitudeOutlierRejection = False
+        config.minMatchDistanceArcSec = 0.0
+        config.maxIter = 2
+        task = AstrometryTask(config=config, refObjLoader=self.refObjLoader)
+        tolerances = []
+        stats = []
+        matchAndFit = task._matchAndFitWcs
+        computeStats = task._computeMatchStatsOnSky
+
+        def spyMatchAndFit(**kwargs):
+            tolerance = kwargs["matchTolerance"]
+            tolerances.append(None if tolerance is None else tolerance.maxMatchDist)
+            return matchAndFit(**kwargs)
+
+        def spyComputeStats(matches):
+            stats.append(computeStats(matches))
+            return stats[-1]
+
+        catalog = self.makeSourceCat(self.tanWcs, self._makeSourceCatalogSchema(), doScatterCentroids=True)
+        with (unittest.mock.patch.object(task, "_matchAndFitWcs", side_effect=spyMatchAndFit),
+              unittest.mock.patch.object(task, "_computeMatchStatsOnSky", side_effect=spyComputeStats)):
+            task.solve(self.exposure, catalog)
+        self.assertEqual(len(tolerances), 2)
+        self.assertIsNone(tolerances[0])
+        self.assertEqual(tolerances[1], stats[0].maxMatchDist)
 
     def _solveWithFaintSources(self, nFailures, shift=0.0, wrongMatches=False):
         """Fit with a third of the sources fainter than all references.
